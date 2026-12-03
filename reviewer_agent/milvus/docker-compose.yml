@@ -1,0 +1,48 @@
+# =============================================================
+# Standalone Milvus for Grants AI Services (reviewer_agent)
+#
+# Single-container Milvus in EMBEDDED mode (embedded etcd +
+# local storage) — mirrors the working DARTS "darts_milvus"
+# setup, so no external etcd/MinIO images are required.
+#
+# Runs fully independent of the DARTS Desktop container:
+#   Milvus gRPC (host) : 19540  -> container 19530
+#   Milvus metrics     : 9191   -> container 9091
+#
+# Everything is namespaced "grants_*" so container names and
+# data volumes never collide with DARTS.
+#
+# Usage (from this folder):
+#   docker compose -p grants-milvus up -d
+#   docker compose -p grants-milvus down          # stop, keep data
+#   docker compose -p grants-milvus down -v       # stop, delete data
+# =============================================================
+services:
+  milvus:
+    container_name: grants_milvus_standalone
+    image: milvusdb/milvus:v2.5.5
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_USE_EMBED: "true"
+      ETCD_DATA_DIR: /var/lib/milvus/etcd
+      ETCD_CONFIG_PATH: /milvus/configs/embedEtcd.yaml
+      COMMON_STORAGETYPE: local
+    volumes:
+      - grants_milvus_data:/var/lib/milvus
+      - ./embedEtcd.yaml:/milvus/configs/embedEtcd.yaml
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 3
+    ports:
+      # host 19540 -> container 19530 (gRPC SDK endpoint)
+      - "19540:19530"
+      # host 9191  -> container 9091  (metrics/health)
+      - "9191:9091"
+
+volumes:
+  grants_milvus_data:
