@@ -28,14 +28,18 @@ import io.swagger.v3.oas.annotations.media.Schema;
                       "answer": "The reservation requests $250,000 over an 18-month project timeline.",
                       "usedSummary": true,
                       "usedDocuments": true,
-                      "documentChunks": 3
+                      "documentChunks": 3,
+                      "usedUserKnowledge": false,
+                      "userKnowledgeChunks": 0
                     },
                     {
-                      "question": "Who is the primary contact for this reservation?",
-                      "answer": "The primary contact is Jane Doe (jane.doe@example.org).",
-                      "usedSummary": true,
+                      "question": "What contact method does this user prefer?",
+                      "answer": "This user prefers email contact.",
+                      "usedSummary": false,
                       "usedDocuments": false,
-                      "documentChunks": 0
+                      "documentChunks": 0,
+                      "usedUserKnowledge": true,
+                      "userKnowledgeChunks": 1
                     }
                   ]
                 }"""
@@ -52,11 +56,13 @@ public record SupplementalAnswerResponse(
     /**
      * A single answer with provenance.
      *
-     * @param question       the question that was asked
-     * @param answer         the grounded answer
-     * @param usedSummary    whether the stored AI summary was available and used
-     * @param usedDocuments  whether indexed document excerpts were used
-     * @param documentChunks number of document chunks used as context
+     * @param question            the question that was asked
+     * @param answer              the grounded answer
+     * @param usedSummary         whether the stored AI summary was available and used
+     * @param usedDocuments       whether reservation document excerpts were used
+     * @param documentChunks      number of reservation document chunks used as context
+     * @param usedUserKnowledge   whether the logged-in user's personal knowledge base was used
+     * @param userKnowledgeChunks number of personal knowledge chunks used as context
      */
     @Schema(name = "AnswerItem", description = "An answer to a single question, with provenance.")
     public record AnswerItem(
@@ -64,11 +70,14 @@ public record SupplementalAnswerResponse(
             String  answer,
             boolean usedSummary,
             boolean usedDocuments,
-            int     documentChunks
+            int     documentChunks,
+            boolean usedUserKnowledge,
+            int     userKnowledgeChunks
     ) {
         public static AnswerItem from(SupplementalQaService.Answer a) {
             return new AnswerItem(a.question(), a.answer(),
-                    a.usedSummary(), a.usedDocuments(), a.documentChunks());
+                    a.usedSummary(), a.usedDocuments(), a.documentChunks(),
+                    a.usedUserKnowledge(), a.userKnowledgeChunks());
         }
     }
 
