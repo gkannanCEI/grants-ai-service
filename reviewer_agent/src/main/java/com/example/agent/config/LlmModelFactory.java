@@ -1,5 +1,8 @@
 package com.example.agent.config;
 
+import java.lang.reflect.Field;
+import java.util.Map;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -80,7 +83,18 @@ public class LlmModelFactory {
             log.info("Provider=Anthropic  model={}  base={}", model, base);
 
         } else {
-            // Gemini or any other ADK-native model — no extra setup needed
+            // Gemini or any other ADK-native model. ADK's GenAI client reads the
+            // key via System.getenv("GOOGLE_API_KEY" / "GEMINI_API_KEY") — it does
+            // NOT read application.properties or system properties. When the user
+            // configured the key via agent.provider.api-key (and no real env var
+            // is set), inject it into the live process environment so the ADK
+            // client can find it. This is why chat works without running env.bat.
+            if (!apiKey.isBlank()) {
+                setIfAbsent("GOOGLE_API_KEY", apiKey);
+                setIfAbsent("GEMINI_API_KEY", apiKey);
+                injectEnvIfAbsent("GOOGLE_API_KEY", apiKey);
+                injectEnvIfAbsent("GEMINI_API_KEY", apiKey);
+            }
             log.info("Provider=Gemini  model={}", model);
         }
 
@@ -127,6 +141,12 @@ public class LlmModelFactory {
         };
     }
 
+    /** The configured API key (trimmed), or empty string if none is set. */
+    public String resolveApiKey() {
+        String key = props.getProvider().getApiKey();
+        return key == null ? "" : key.trim();
+    }
+
     // ── Private helpers ──────────────────────────────────────────────────────
 
     /**
@@ -137,6 +157,35 @@ public class LlmModelFactory {
         if (System.getProperty(key) == null && System.getenv(key) == null) {
             System.setProperty(key, value);
             log.debug("Set system property {}={}", key, key.contains("KEY") ? "***" : value);
+        }
+    }
+
+    /**
+     * Injects a variable into the LIVE process environment (what
+     * {@link System#getenv(String)} returns) only if not already set by the OS.
+     *
+     * <p>Java provides no public API to mutate the process environment, but
+     * libraries such as the Google GenAI client read credentials exclusively via
+     * {@code System.getenv}. When the key is supplied through
+     * {@code application.properties} rather than a real OS variable, we reflect
+     * into the unmodifiable map backing {@code System.getenv} so the key becomes
+     * visible to those libraries. Best-effort: failures are logged, not fatal.
+     */
+    @SuppressWarnings("unchecked")
+    private void injectEnvIfAbsent(String key, String value) {
+        if (System.getenv(key) != null) {
+            return; // real OS env var wins
+        }
+        try {
+            Map<String, String> env = System.getenv();
+            Field field = env.getClass().getDeclaredField("m");
+            field.setAccessible(true);
+            ((Map<String, String>) field.get(env)).put(key, value);
+            log.debug("Injected process env {}=*** for GenAI client lookup", key);
+        } catch (Exception e) {
+            log.warn("Could not inject {} into process environment ({}). "
+                    + "If chat reports a missing API key, set {} as an OS environment "
+                    + "variable before starting the app.", key, e.getClass().getSimpleName(), key);
         }
     }
 }

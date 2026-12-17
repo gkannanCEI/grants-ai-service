@@ -1,6 +1,7 @@
 package com.example.agent.vector;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 
@@ -125,6 +126,40 @@ public class MilvusVectorStore implements VectorStore {
 
     @Override
     public List<VectorDocument> search(List<Float> queryEmbedding, int topK, String applicationId) {
+        return search(queryEmbedding, topK, applicationId, null);
+    }
+
+    /**
+     * Builds the Milvus boolean expression for a search, or null when nothing restricts it.
+     * Values are quoted and escaped (backslash and double quote) so an id can never break out
+     * of its string literal. Excluded ids are sorted so the expression is deterministic.
+     */
+    static String buildFilter(String applicationId, Collection<String> excludedDocumentIds) {
+        List<String> conditions = new ArrayList<>(2);
+        if (applicationId != null && !applicationId.isBlank()) {
+            conditions.add(FIELD_APPLICATION_ID + " == " + quote(applicationId));
+        }
+        if (excludedDocumentIds != null && !excludedDocumentIds.isEmpty()) {
+            String list = excludedDocumentIds.stream()
+                    .filter(id -> id != null && !id.isBlank())
+                    .distinct()
+                    .sorted()
+                    .map(MilvusVectorStore::quote)
+                    .collect(java.util.stream.Collectors.joining(", "));
+            if (!list.isEmpty()) {
+                conditions.add(FIELD_SOURCE + " not in [" + list + "]");
+            }
+        }
+        return conditions.isEmpty() ? null : String.join(" and ", conditions);
+    }
+
+    private static String quote(String value) {
+        return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+
+    @Override
+    public List<VectorDocument> search(List<Float> queryEmbedding, int topK, String applicationId,
+                                       Collection<String> excludedDocumentIds) {
         requireConnected();
         try {
             // Milvus v2 SearchReq.data() requires List<BaseVector> — wrap in FloatVec
@@ -136,12 +171,14 @@ public class MilvusVectorStore implements VectorStore {
                     .data(vectors)
                     .annsField(FIELD_EMBEDDING)
                     .topK(topK)
+                    // HNSW search-time breadth: higher ef = better recall at some latency cost.
+                    .searchParams(Map.of("ef", Math.max(64, topK * 4)))
                     .outputFields(List.of(FIELD_ID, FIELD_CONTENT, FIELD_SOURCE, FIELD_APPLICATION_ID));
 
-            // Scope the search to a single application when requested.
-            if (applicationId != null && !applicationId.isBlank()) {
-                String safe = applicationId.replace("\"", "\\\"");
-                builder.filter(FIELD_APPLICATION_ID + " == \"" + safe + "\"");
+            // Scope the search to one application and/or skip superseded documents.
+            String filter = buildFilter(applicationId, excludedDocumentIds);
+            if (filter != null) {
+                builder.filter(filter);
             }
 
             SearchResp resp = client.search(builder.build());
@@ -169,8 +206,9 @@ public class MilvusVectorStore implements VectorStore {
                 }
             }
 
-            log.info("Vector search returned {} results (topK={} applicationId={})",
-                    results.size(), topK, applicationId);
+            log.info("Vector search returned {} results (topK={} applicationId={} excludedDocuments={})",
+                    results.size(), topK, applicationId,
+                    excludedDocumentIds == null ? 0 : excludedDocumentIds.size());
             return results;
         } catch (Exception e) {
             throw new VectorStoreException("Search failed: " + e.getMessage(), e);
@@ -188,6 +226,25 @@ public class MilvusVectorStore implements VectorStore {
             log.info("Deleted id={} from collection={}", id, config.getCollection());
         } catch (Exception e) {
             throw new VectorStoreException("Delete failed for id=" + id + ": " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void deleteByDocumentId(String documentId) {
+        requireConnected();
+        if (documentId == null || documentId.isBlank()) {
+            throw new VectorStoreException("deleteByDocumentId requires a documentId");
+        }
+        try {
+            client.delete(DeleteReq.builder()
+                    .collectionName(config.getCollection())
+                    .filter(FIELD_SOURCE + " == " + quote(documentId))
+                    .build());
+            log.info("Deleted all chunks of documentId={} from collection={}",
+                    documentId, config.getCollection());
+        } catch (Exception e) {
+            throw new VectorStoreException(
+                    "Delete failed for documentId=" + documentId + ": " + e.getMessage(), e);
         }
     }
 
@@ -258,11 +315,14 @@ public class MilvusVectorStore implements VectorStore {
                 .fieldName(FIELD_APPLICATION_ID).dataType(DataType.VarChar)
                 .maxLength(256).build());
 
+        // HNSW gives better recall/latency than IVF_FLAT for most RAG workloads.
+        //   M              = max edges per node (16 is a solid default)
+        //   efConstruction = build-time candidate list size (higher = better graph, slower build)
         IndexParam index = IndexParam.builder()
                 .fieldName(FIELD_EMBEDDING)
-                .indexType(IndexParam.IndexType.IVF_FLAT)
+                .indexType(IndexParam.IndexType.HNSW)
                 .metricType(IndexParam.MetricType.COSINE)
-                .extraParams(Map.of("nlist", 128))
+                .extraParams(Map.of("M", 16, "efConstruction", 200))
                 .build();
 
         client.createCollection(CreateCollectionReq.builder()

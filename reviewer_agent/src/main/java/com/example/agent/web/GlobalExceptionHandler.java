@@ -1,8 +1,10 @@
 package com.example.agent.web;
 
 import com.example.agent.exception.AgentException;
+import com.example.agent.exception.InvalidRequestException;
 import com.example.agent.exception.ToolExecutionException;
 import com.example.agent.exception.VectorStoreException;
+import com.example.agent.exception.VersionConflictException;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -11,6 +13,7 @@ import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.util.stream.Collectors;
@@ -40,6 +43,36 @@ public class GlobalExceptionHandler {
                 .collect(Collectors.joining(", "));
 
         log.warn("Validation failed [{}]: {}", req.getRequestURI(), detail);
+        return ResponseEntity.badRequest()
+                .body(ErrorResponse.of(400, "Validation Failed", detail, req.getRequestURI()));
+    }
+
+    @ExceptionHandler(VersionConflictException.class)
+    public ResponseEntity<ErrorResponse> handleVersionConflict(
+            VersionConflictException ex, HttpServletRequest req) {
+
+        log.warn("Version conflict [{}]: {}", req.getRequestURI(), ex.getMessage());
+        return ResponseEntity.status(409)
+                .body(ErrorResponse.of(409, "Conflict", ex.getMessage(), req.getRequestURI()));
+    }
+
+    @ExceptionHandler(InvalidRequestException.class)
+    public ResponseEntity<ErrorResponse> handleInvalidRequest(
+            InvalidRequestException ex, HttpServletRequest req) {
+
+        log.warn("Invalid request [{}]: {}", req.getRequestURI(), ex.getMessage());
+        return ResponseEntity.badRequest()
+                .body(ErrorResponse.of(400, "Validation Failed", ex.getMessage(), req.getRequestURI()));
+    }
+
+    /** A request parameter could not be converted (e.g. extractKnowledgeObjects=maybe). */
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    public ResponseEntity<ErrorResponse> handleTypeMismatch(
+            MethodArgumentTypeMismatchException ex, HttpServletRequest req) {
+
+        String expected = ex.getRequiredType() != null ? ex.getRequiredType().getSimpleName() : "a valid value";
+        String detail = "Parameter '" + ex.getName() + "' must be " + expected;
+        log.warn("Bad parameter [{}]: {}", req.getRequestURI(), detail);
         return ResponseEntity.badRequest()
                 .body(ErrorResponse.of(400, "Validation Failed", detail, req.getRequestURI()));
     }

@@ -56,6 +56,15 @@ public class SimpleDocumentIngestor {
      * @return IngestResult with documentId and extraction statistics
      */
     public IngestResult ingest(MultipartFile file, String applicationId) {
+        return ingest(file, applicationId, DocumentDetails.defaultsFor(file.getOriginalFilename()));
+    }
+
+    /**
+     * Same as {@link #ingest(MultipartFile, String)} but also records the supplied
+     * document details on the metadata row. The details must already be validated
+     * (see {@link DocumentDetails#resolve}); they do not affect extraction.
+     */
+    public IngestResult ingest(MultipartFile file, String applicationId, DocumentDetails details) {
         String documentId = java.util.UUID.randomUUID().toString();
         String fileName   = file.getOriginalFilename() != null ? file.getOriginalFilename() : "unknown";
 
@@ -110,10 +119,14 @@ public class SimpleDocumentIngestor {
         String effectiveAppId = (applicationId != null && !applicationId.isBlank())
                 ? applicationId : InMemoryDocumentStore.DEFAULT_APPLICATION_ID;
 
-        IngestResult result =
-                new IngestResult(documentId, effectiveAppId, fileName, mimeType, text.length(), 1, pageCount);
-        documentRegistry.register(result);
-        return result;
+        IngestResult result = new IngestResult(documentId, effectiveAppId, fileName, mimeType,
+                text.length(), 1, pageCount,
+                details.documentType(), details.title(), details.description(),
+                details.extractKnowledgeObjects(), details.buildOntology(),
+                details.generateStructuredPolicyObjects(),
+                details.generationRequestId(),
+                null);                                 // version is assigned when the row is registered
+        return documentRegistry.register(result, details.version());
     }
 
     /**

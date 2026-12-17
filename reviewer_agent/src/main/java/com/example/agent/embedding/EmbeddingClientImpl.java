@@ -95,6 +95,24 @@ public class EmbeddingClientImpl implements EmbeddingClient {
         };
     }
 
+    @Override
+    public List<List<Float>> embedBatch(List<String> texts) {
+        if (texts == null || texts.isEmpty()) {
+            return List.of();
+        }
+        // OpenAI-compatible endpoints accept an array of inputs in a single request.
+        // Gemini and Ollama embedding endpoints are single-input, so we fall back to
+        // per-item calls there (each one still benefits from retry/backoff).
+        if ("openai".equals(detectedProvider)) {
+            return embedBatchWithOpenAi(texts);
+        }
+        List<List<Float>> out = new ArrayList<>(texts.size());
+        for (String t : texts) {
+            out.add(embed(t));
+        }
+        return out;
+    }
+
     // ── Gemini — REST API ────────────────────────────────────────────────────
 
     private List<Float> embedWithGemini(String text) {
@@ -147,6 +165,39 @@ public class EmbeddingClientImpl implements EmbeddingClient {
         }
     }
 
+    // ── OpenAI-compatible — batch REST API ───────────────────────────────────
+
+    private List<List<Float>> embedBatchWithOpenAi(List<String> texts) {
+        try {
+            String apiKey = resolveApiKey("OPENAI_API_KEY");
+            String body   = mapper.writeValueAsString(
+                    Map.of("model", embedModel, "input", texts)
+            );
+            String authHeader = (apiKey != null && !apiKey.isBlank()) ? "Bearer " + apiKey : null;
+
+            HttpResponse<String> resp = post(providerBaseUrl + "/embeddings", body, authHeader);
+            if (resp.statusCode() != 200) {
+                throw new AgentException("OpenAI batch embedding HTTP " + resp.statusCode()
+                        + ": " + truncate(resp.body(), 200));
+            }
+            // Response: { "data": [ { "index": 0, "embedding": [...] }, ... ] }
+            // Order is not guaranteed, so key results by their "index" field.
+            JsonNode data = mapper.readTree(resp.body()).path("data");
+            List<List<Float>> ordered = new ArrayList<>(java.util.Collections.nCopies(texts.size(), null));
+            for (JsonNode item : data) {
+                int idx = item.path("index").asInt();
+                if (idx >= 0 && idx < ordered.size()) {
+                    ordered.set(idx, parseFloatArray(item.path("embedding")));
+                }
+            }
+            return ordered;
+        } catch (AgentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new AgentException("OpenAI batch embedding failed: " + e.getMessage(), e);
+        }
+    }
+
     // ── OpenAI-compatible — REST API ─────────────────────────────────────────
 
     private List<Float> embedWithOpenAi(String text) {
@@ -188,6 +239,10 @@ public class EmbeddingClientImpl implements EmbeddingClient {
     // aborted before it can exhaust the heap (the SelectorManager-thread OOM we hit otherwise).
     private static final long MAX_RESPONSE_BYTES = 8L * 1024 * 1024; // 8 MB
 
+    // Retry config for transient embedding failures (rate limits, 5xx, network blips).
+    private static final int  MAX_RETRIES   = 3;
+    private static final long BASE_BACKOFF_MS = 500L;
+
     private HttpResponse<String> post(String url, String body, String authHeader) throws Exception {
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(url))
@@ -199,18 +254,62 @@ public class EmbeddingClientImpl implements EmbeddingClient {
         if (authHeader != null) {
             builder.header("Authorization", authHeader);
         }
+        HttpRequest request = builder.build();
 
-        // Read the body as a byte stream and enforce a maximum size, rather than
-        // BodyHandlers.ofString() which buffers the entire (possibly unbounded) body.
-        HttpResponse<java.io.InputStream> resp =
-                httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
+        Exception lastError = null;
+        for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+            try {
+                // Read the body as a byte stream and enforce a maximum size, rather than
+                // BodyHandlers.ofString() which buffers the entire (possibly unbounded) body.
+                HttpResponse<java.io.InputStream> resp =
+                        httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
 
-        byte[] bytes = readBounded(resp.body(), MAX_RESPONSE_BYTES);
-        String text  = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
-        log.debug("Embedding HTTP {} — read {} bytes from {}", resp.statusCode(), bytes.length, url);
+                byte[] bytes = readBounded(resp.body(), MAX_RESPONSE_BYTES);
+                String text  = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                int status   = resp.statusCode();
+                log.debug("Embedding HTTP {} — read {} bytes from {} (attempt {})",
+                        status, bytes.length, url, attempt + 1);
 
-        // Re-wrap as a String-typed HttpResponse so callers are unchanged.
-        return new StringBodyResponse(resp, text);
+                // Retry on rate-limit (429) and server errors (5xx); return everything else.
+                if ((status == 429 || status >= 500) && attempt < MAX_RETRIES) {
+                    sleepBackoff(attempt, status + " response");
+                    continue;
+                }
+
+                // Re-wrap as a String-typed HttpResponse so callers are unchanged.
+                return new StringBodyResponse(resp, text);
+
+            } catch (java.io.IOException | InterruptedException e) {
+                // Network error / timeout — retryable.
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                lastError = e;
+                if (attempt < MAX_RETRIES) {
+                    sleepBackoff(attempt, e.getClass().getSimpleName());
+                    continue;
+                }
+                throw e;
+            }
+        }
+        // Exhausted retries on repeated transient HTTP errors.
+        throw new AgentException(
+                "Embedding request to " + url + " failed after " + (MAX_RETRIES + 1) + " attempts"
+                + (lastError != null ? ": " + lastError.getMessage() : " (transient HTTP errors)"),
+                lastError);
+    }
+
+    /** Exponential backoff with jitter between retry attempts. */
+    private void sleepBackoff(int attempt, String reason) {
+        long delay = (long) (BASE_BACKOFF_MS * Math.pow(2, attempt))
+                + java.util.concurrent.ThreadLocalRandom.current().nextLong(250);
+        log.warn("Embedding call transient failure ({}) — retrying in {}ms (attempt {}/{})",
+                reason, delay, attempt + 1, MAX_RETRIES);
+        try {
+            Thread.sleep(delay);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /** Reads up to {@code maxBytes} from the stream, throwing if the body exceeds the cap. */

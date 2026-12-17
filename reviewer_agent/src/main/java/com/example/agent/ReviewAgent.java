@@ -10,6 +10,7 @@ import com.example.agent.config.LlmModelFactory;
 import com.example.agent.tools.DocumentReaderTool;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.models.Gemini;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.FunctionTool;
 
@@ -50,17 +51,39 @@ public class ReviewAgent {
     @Bean
     public BaseAgent rootAgent() {
         String modelString = modelFactory.resolveModelString();
-        log.info("Building ReviewAgent — model={}", modelString);
+        String provider    = LlmModelFactory.resolveProvider(props);
+        log.info("Building ReviewAgent — model={} provider={}", modelString, provider);
 
         BaseTool readDocumentTool      = FunctionTool.create(documentReaderTool, "readDocument");
         BaseTool readByApplicationTool = FunctionTool.create(documentReaderTool, "readDocumentByApplicationId");
 
-        return LlmAgent.builder()
+        LlmAgent.Builder builder = LlmAgent.builder()
                 .name(props.getName())
                 .description(props.getDescription())
                 .instruction(props.getInstruction())
-                .model(modelString)
-                .tools(readDocumentTool, readByApplicationTool)
-                .build();
+                .tools(readDocumentTool, readByApplicationTool);
+
+        // For Gemini, build the model explicitly with the API key passed in, so
+        // we do NOT depend on the ADK GenAI client finding GOOGLE_API_KEY in the
+        // OS environment. The key comes from agent.provider.api-key (which can in
+        // turn be fed by an env var). For other providers, pass the model string
+        // and let the existing provider setup handle credentials.
+        if ("gemini".equals(provider)) {
+            String apiKey = modelFactory.resolveApiKey();
+            if (apiKey.isBlank()) {
+                throw new IllegalStateException(
+                        "Gemini API key is not configured. Set agent.provider.api-key in "
+                        + "application.properties or the GOOGLE_API_KEY environment variable.");
+            }
+            Gemini gemini = Gemini.builder()
+                    .modelName(modelString)
+                    .apiKey(apiKey)
+                    .build();
+            builder.model(gemini);
+        } else {
+            builder.model(modelString);
+        }
+
+        return builder.build();
     }
 }

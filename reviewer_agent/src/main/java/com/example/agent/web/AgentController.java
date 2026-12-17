@@ -22,6 +22,7 @@ import com.example.agent.audit.AuditService;
 import com.example.agent.context.ContextManager;
 import com.example.agent.context.ConversationTurn;
 import com.example.agent.core.AgentRunner;
+import com.example.agent.document.DocumentDetails;
 import com.example.agent.document.DocumentIngestor;
 import com.example.agent.document.DocumentRegistry;
 import com.example.agent.document.DocumentSummary;
@@ -35,6 +36,7 @@ import com.example.agent.reservation.SupplementalQaService;
 import com.example.agent.model.AgentResponse;
 
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.ExampleObject;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -101,34 +103,83 @@ public class AgentController {
 
     // ── Document upload ──────────────────────────────────────────────────────
 
+    @Operation(
+            summary = "Upload and index a document",
+            description = """
+                    Extracts the document text, chunks and embeds it, and records a metadata row.
+                    Only 'file' is required. The optional document details (documentType, title,
+                    description and the three processing flags) are validated BEFORE any extraction
+                    or embedding, so an invalid request does no work and stores nothing.
+
+                    Defaults: documentType=OTHER, title=file name without extension, flags=true.
+                    The three flags are stored only; they do not change ingestion yet.""")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Document indexed",
+                    content = @Content(schema = @Schema(implementation = IngestResult.class))),
+            @ApiResponse(responseCode = "400",
+                    description = "Empty file, documentType not allowed, title longer than 255, "
+                            + "description longer than 2000, or a flag that is not true/false",
+                    content = @Content(schema = @Schema(implementation = ErrorResponse.class)))
+    })
+    @io.swagger.v3.oas.annotations.parameters.RequestBody(
+            required = true,
+            description = "Multipart form. Only 'file' is required; every other field is optional.",
+            content = @Content(mediaType = MediaType.MULTIPART_FORM_DATA_VALUE,
+                    schema = @Schema(implementation = DocumentUploadForm.class)))
     @PostMapping(value = "/documents/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<?> uploadDocument(
-            @RequestParam("file") MultipartFile file,
-            @RequestParam(value = "applicationId", required = false) String applicationId) {
+            // Each form field is described once, in DocumentUploadForm (the request body schema),
+            // so the @Parameter(hidden) entries keep them out of the OpenAPI query-parameter list.
+            @Parameter(hidden = true) @RequestParam("file") MultipartFile file,
+            @Parameter(hidden = true) @RequestParam(value = "applicationId", required = false) String applicationId,
+            @Parameter(hidden = true) @RequestParam(value = "documentType", required = false) String documentType,
+            @Parameter(hidden = true) @RequestParam(value = "title", required = false) String title,
+            @Parameter(hidden = true) @RequestParam(value = "description", required = false) String description,
+            @Parameter(hidden = true) @RequestParam(value = "extractKnowledgeObjects", defaultValue = "true")
+            boolean extractKnowledgeObjects,
+            @Parameter(hidden = true) @RequestParam(value = "buildOntology", defaultValue = "true")
+            boolean buildOntology,
+            @Parameter(hidden = true) @RequestParam(value = "generateStructuredPolicyObjects", defaultValue = "true")
+            boolean generateStructuredPolicyObjects,
+            @Parameter(hidden = true) @RequestParam(value = "generationRequestId", required = false)
+            String generationRequestId,
+            @Parameter(hidden = true) @RequestParam(value = "version", required = false)
+            Integer version) {
 
-        log.info("POST /api/documents/upload - file={} size={}B applicationId={}",
-                file.getOriginalFilename(), file.getSize(), applicationId);
+        log.info("POST /api/documents/upload - file={} size={}B applicationId={} documentType={}",
+                file.getOriginalFilename(), file.getSize(), applicationId, documentType);
 
         if (file.isEmpty()) {
             audit.documentUploaded(applicationId, file.getOriginalFilename(), null,
-                    file.getSize(), false);
+                    file.getSize(), false, null, null);
             return ResponseEntity.badRequest().body(
                     new ErrorResponse(400, "Bad Request", "Uploaded file is empty",
                             "/api/documents/upload", Instant.now()));
         }
 
         try {
+            // Validate the details FIRST: a bad request must do no extraction/embedding
+            // work and store nothing. Throws InvalidRequestException -> HTTP 400.
+            DocumentDetails details = DocumentDetails.resolve(
+                    file.getOriginalFilename(), documentType, title, description,
+                    extractKnowledgeObjects, buildOntology, generateStructuredPolicyObjects,
+                    generationRequestId, version);
+
+            // An explicit version that already exists is rejected (HTTP 409) here, before any
+            // extraction or embedding. Without an explicit version the next one is assigned later.
+            documentRegistry.assertVersionAvailable(applicationId, details);
+
             // Use whichever ingestor is active based on agent.vector.enabled
             IngestResult result = null;
             if (simpleIngestor != null) {
-                result = simpleIngestor.ingest(file, applicationId);
+                result = simpleIngestor.ingest(file, applicationId, details);
             } else if (vectorIngestor != null) {
-                result = vectorIngestor.ingest(file, applicationId);
+                result = vectorIngestor.ingest(file, applicationId, details);
             }
 
             if (result == null) {
                 audit.documentUploaded(applicationId, file.getOriginalFilename(), null,
-                        file.getSize(), false);
+                        file.getSize(), false, details.documentType().name(), details.title());
                 return ResponseEntity.status(503).body(
                         new ErrorResponse(503, "Service Unavailable",
                                 "No document ingestor is available",
@@ -136,13 +187,39 @@ public class AgentController {
             }
 
             audit.documentUploaded(result.applicationId(), result.fileName(),
-                    result.documentId(), file.getSize(), true);
+                    result.documentId(), file.getSize(), true,
+                    result.documentType().name(), result.title());
             return ResponseEntity.ok(result);
         } catch (RuntimeException e) {
             audit.documentUploaded(applicationId, file.getOriginalFilename(), null,
-                    file.getSize(), false);
+                    file.getSize(), false, null, null);
             throw e;
         }
+    }
+
+    // ── List all tracked documents ───────────────────────────────────────────
+
+    /**
+     * Lists the most recent documents across every application (newest first,
+     * max 200) with their processing status. Metadata only.
+     */
+    @Operation(
+            summary = "List tracked documents",
+            description = """
+                    The most recent documents across every application, newest first (max 200, applied
+                    after the filters). Optional filters: generationRequestId keeps only the documents of
+                    that generation request; latestOnly=true keeps only the newest INDEXED version of each
+                    document (documents that share applicationId, documentType and title).""")
+    @GetMapping("/documents")
+    public ResponseEntity<List<DocumentSummary>> listAllDocuments(
+            @Parameter(description = "Only documents uploaded with this generationRequestId")
+            @RequestParam(value = "generationRequestId", required = false) String generationRequestId,
+            @Parameter(description = "Only the newest INDEXED version of each document")
+            @RequestParam(value = "latestOnly", defaultValue = "false") boolean latestOnly) {
+        List<DocumentSummary> documents = documentRegistry.listAll(generationRequestId, latestOnly);
+        log.info("GET /api/documents - {} document(s) tracked (generationRequestId={} latestOnly={})",
+                documents.size(), generationRequestId, latestOnly);
+        return ResponseEntity.ok(documents);
     }
 
     // ── List indexed documents for a session ─────────────────────────────────
@@ -154,10 +231,23 @@ public class AgentController {
      *
      * Returns an empty list (200) when nothing has been indexed for the id.
      */
+    @Operation(
+            summary = "List the documents of one application",
+            description = """
+                    Newest first. Optional filters: generationRequestId keeps only the documents of that
+                    generation request; latestOnly=true keeps only the newest INDEXED version of each
+                    document (documents that share documentType and title).""")
     @GetMapping("/documents/{applicationId}")
-    public ResponseEntity<List<DocumentSummary>> listDocuments(@PathVariable String applicationId) {
-        List<DocumentSummary> documents = documentRegistry.listByApplicationId(applicationId);
-        log.info("GET /api/documents/{} - {} document(s) tracked", applicationId, documents.size());
+    public ResponseEntity<List<DocumentSummary>> listDocuments(
+            @PathVariable String applicationId,
+            @Parameter(description = "Only documents uploaded with this generationRequestId")
+            @RequestParam(value = "generationRequestId", required = false) String generationRequestId,
+            @Parameter(description = "Only the newest INDEXED version of each document")
+            @RequestParam(value = "latestOnly", defaultValue = "false") boolean latestOnly) {
+        List<DocumentSummary> documents =
+                documentRegistry.listByApplicationId(applicationId, generationRequestId, latestOnly);
+        log.info("GET /api/documents/{} - {} document(s) tracked (generationRequestId={} latestOnly={})",
+                applicationId, documents.size(), generationRequestId, latestOnly);
         return ResponseEntity.ok(documents);
     }
 
@@ -237,7 +327,8 @@ public class AgentController {
 
         AgentResponse result = agentRunner.run(
                 new AgentRequest(request.userId(), request.sessionId(),
-                        request.applicationId(), request.message())
+                        request.applicationId(), request.message(),
+                        Boolean.TRUE.equals(request.includeAllVersions()))
         );
 
         return ResponseEntity.ok(new ChatResponse(
@@ -383,7 +474,8 @@ public class AgentController {
                 .toList();
 
         List<SupplementalQaService.Answer> answers =
-                supplementalQaService.answerAll(request.reservationId(), request.cid(), questions);
+                supplementalQaService.answerAll(request.reservationId(), request.cid(), questions,
+                        Boolean.TRUE.equals(request.includeAllVersions()));
 
         return ResponseEntity.ok(
                 SupplementalAnswerResponse.from(request.reservationId(), answers));

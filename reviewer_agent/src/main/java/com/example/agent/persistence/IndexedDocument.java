@@ -73,6 +73,44 @@ public class IndexedDocument {
     @Column(name = "indexed_at")
     private Instant indexedAt;
 
+    // ── Document details supplied at upload time (migration V4) ──────────────
+
+    /** Defaults to OTHER for every path that does not supply a type. */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "document_type", nullable = false, length = 40)
+    private DocumentType documentType = DocumentType.OTHER;
+
+    @Column(name = "title", length = 255)
+    private String title;
+
+    @Column(name = "description", length = 2000)
+    private String description;
+
+    /** Stored only for now — does not change extraction, chunking or embedding. */
+    @Column(name = "opt_extract_knowledge_objects", nullable = false)
+    private boolean extractKnowledgeObjects = true;
+
+    /** Stored only for now — does not change extraction, chunking or embedding. */
+    @Column(name = "opt_build_ontology", nullable = false)
+    private boolean buildOntology = true;
+
+    /** Stored only for now — does not change extraction, chunking or embedding. */
+    @Column(name = "opt_generate_policy_objects", nullable = false)
+    private boolean generateStructuredPolicyObjects = true;
+
+    // ── Request grouping and versioning (migration V5) ───────────────────────
+
+    /** Caller-supplied id grouping the documents of one AI generation request. May be null. */
+    @Column(name = "generation_request_id", length = 128)
+    private String generationRequestId;
+
+    /**
+     * Version within the document key (applicationId + documentType + lower(title)).
+     * Assigned when the document is indexed; null for FAILED / PENDING rows.
+     */
+    @Column(name = "version")
+    private Integer version;
+
     protected IndexedDocument() {
         // for JPA
     }
@@ -155,4 +193,28 @@ public class IndexedDocument {
 
     public Instant getIndexedAt()            { return indexedAt; }
     public void    setIndexedAt(Instant v)   { this.indexedAt = v; }
+
+    public String getGenerationRequestId()          { return generationRequestId; }
+    public void   setGenerationRequestId(String v)  { this.generationRequestId = v; }
+
+    public Integer getVersion()                     { return version; }
+    public void    setVersion(Integer v)            { this.version = v; }
+
+    public DocumentType getDocumentType()           { return documentType; }
+    public void   setDocumentType(DocumentType v)   { this.documentType = v; }
+
+    public String getTitle()                 { return title; }
+    public void   setTitle(String v)         { this.title = v; }
+
+    public String getDescription()           { return description; }
+    public void   setDescription(String v)   { this.description = v; }
+
+    public boolean isExtractKnowledgeObjects()          { return extractKnowledgeObjects; }
+    public void    setExtractKnowledgeObjects(boolean v) { this.extractKnowledgeObjects = v; }
+
+    public boolean isBuildOntology()                    { return buildOntology; }
+    public void    setBuildOntology(boolean v)          { this.buildOntology = v; }
+
+    public boolean isGenerateStructuredPolicyObjects()          { return generateStructuredPolicyObjects; }
+    public void    setGenerateStructuredPolicyObjects(boolean v) { this.generateStructuredPolicyObjects = v; }
 }
