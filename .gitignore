@@ -1,0 +1,8 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+*.key
+secrets/
+reviewer_agent/env.bat
