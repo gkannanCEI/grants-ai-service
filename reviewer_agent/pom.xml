@@ -55,6 +55,13 @@
             <artifactId>spring-boot-starter-validation</artifactId>
         </dependency>
 
+        <!-- ── Lombok — @Data DTOs for the funding-round AI feature ── -->
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- ── Logging — Log4j2 (replaces the default Logback) ── -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
