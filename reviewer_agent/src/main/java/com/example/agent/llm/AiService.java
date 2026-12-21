@@ -1,10 +1,13 @@
 package com.example.agent.llm;
 
+import java.util.List;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import com.example.agent.model.AdvisorInsightRequest;
 import com.example.agent.model.FundingRoundRequest;
 
 /** Picks the funding-round provider from {@code ai.provider} (default ollama). */
@@ -27,15 +30,24 @@ public class AiService implements AiProvider {
 
     @Override
     public FundingRoundRequest generateFundingRound(String prompt) {
+        return activeProvider().generateFundingRound(prompt);
+    }
+
+    @Override
+    public List<String> generateAdvisorInsights(AdvisorInsightRequest request) {
+        return activeProvider().generateAdvisorInsights(request);
+    }
+
+    private AiProvider activeProvider() {
         String p = provider == null ? "ollama" : provider.trim().toLowerCase();
         switch (p) {
             case "gemini":
-                return geminiService.generateFundingRound(prompt);
+                return geminiService;
             case "ollama":
-                return ollamaService.generateFundingRound(prompt);
+                return ollamaService;
             default:
                 log.warn("Unknown ai.provider '{}', falling back to ollama", p);
-                return ollamaService.generateFundingRound(prompt);
+                return ollamaService;
         }
     }
 }

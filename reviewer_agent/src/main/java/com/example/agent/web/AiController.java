@@ -1,5 +1,6 @@
 package com.example.agent.web;
 
+import java.util.List;
 import java.util.Map;
 
 import org.slf4j.Logger;
@@ -11,6 +12,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.example.agent.llm.AiService;
+import com.example.agent.model.AdvisorInsightRequest;
 import com.example.agent.model.FundingRoundRequest;
 
 /** AI Assistant — turns a sentence into a pre-filled funding round. Saves nothing. */
@@ -38,6 +40,22 @@ public class AiController {
             log.error("AI funding-round generation failed: {}", e.getMessage());
             return ResponseEntity.internalServerError()
                     .body(Map.of("error", "AI generation failed: " + e.getMessage()));
+        }
+    }
+
+    @PostMapping("/advisor-insights")
+    public ResponseEntity<?> advisorInsights(@RequestBody(required = false) AdvisorInsightRequest request) {
+        if (request == null) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("error", "AdvisorInsightRequest context must not be null"));
+        }
+        try {
+            List<String> insights = aiService.generateAdvisorInsights(request);
+            return ResponseEntity.ok(insights);
+        } catch (Exception e) {
+            log.error("AI advisor insights generation failed: {}", e.getMessage());
+            return ResponseEntity.internalServerError()
+                    .body(Map.of("error", "AI advisor insights generation failed: " + e.getMessage()));
         }
     }
 }

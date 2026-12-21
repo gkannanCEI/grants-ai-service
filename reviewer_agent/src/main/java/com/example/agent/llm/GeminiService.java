@@ -1,5 +1,6 @@
 package com.example.agent.llm;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -11,6 +12,7 @@ import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestTemplate;
 
+import com.example.agent.model.AdvisorInsightRequest;
 import com.example.agent.model.FundingRoundRequest;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -39,13 +41,25 @@ public class GeminiService implements AiProvider {
     @Override
     public FundingRoundRequest generateFundingRound(String prompt) {
         FundingRoundSupport.requirePrompt(prompt);
+        String text = generateText(FundingRoundSupport.INSTRUCTION + prompt, true);
+        return FundingRoundSupport.parse(mapper, "Gemini", FundingRoundSupport.stripFences(text));
+    }
 
+    @Override
+    public List<String> generateAdvisorInsights(AdvisorInsightRequest request) {
+        String text = generateText(AdvisorInsightSupport.buildPrompt(request), false);
+        return AdvisorInsightSupport.toInsights(text);
+    }
+
+    private String generateText(String promptText, boolean jsonOutput) {
         String url = baseUrl + model + ":generateContent?key=" + apiKey;
-        Map<String, Object> body = Map.of(
-                "contents", List.of(Map.of(
-                        "role", "user",
-                        "parts", List.of(Map.of("text", FundingRoundSupport.INSTRUCTION + prompt)))),
-                "generationConfig", Map.of("responseMimeType", "application/json"));
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("contents", List.of(Map.of(
+                "role", "user",
+                "parts", List.of(Map.of("text", promptText)))));
+        if (jsonOutput) {
+            body.put("generationConfig", Map.of("responseMimeType", "application/json"));
+        }
 
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
@@ -68,7 +82,6 @@ public class GeminiService implements AiProvider {
         if (text == null || text.isBlank()) {
             throw new RuntimeException("Gemini returned empty text content");
         }
-
-        return FundingRoundSupport.parse(mapper, "Gemini", FundingRoundSupport.stripFences(text));
+        return text;
     }
 }

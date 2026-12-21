@@ -1,5 +1,6 @@
 package com.example.agent.llm;
 
+import java.util.List;
 import java.util.Map;
 
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -10,6 +11,7 @@ import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestTemplate;
 
+import com.example.agent.model.AdvisorInsightRequest;
 import com.example.agent.model.FundingRoundRequest;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -36,11 +38,21 @@ public class OllamaService implements AiProvider {
     @Override
     public FundingRoundRequest generateFundingRound(String prompt) {
         FundingRoundSupport.requirePrompt(prompt);
+        String text = generateText(FundingRoundSupport.INSTRUCTION + prompt);
+        return FundingRoundSupport.parse(mapper, "Ollama", FundingRoundSupport.stripFences(text));
+    }
 
+    @Override
+    public List<String> generateAdvisorInsights(AdvisorInsightRequest request) {
+        String text = generateText(AdvisorInsightSupport.buildPrompt(request));
+        return AdvisorInsightSupport.toInsights(text);
+    }
+
+    private String generateText(String promptText) {
         String url = baseUrl + "/api/generate";
         Map<String, Object> body = Map.of(
                 "model", model,
-                "prompt", FundingRoundSupport.INSTRUCTION + prompt,
+                "prompt", promptText,
                 "stream", false);
 
         HttpHeaders headers = new HttpHeaders();
@@ -61,7 +73,6 @@ public class OllamaService implements AiProvider {
         if (text == null || text.isBlank()) {
             throw new RuntimeException("Ollama returned empty response text");
         }
-
-        return FundingRoundSupport.parse(mapper, "Ollama", FundingRoundSupport.stripFences(text));
+        return text;
     }
 }
