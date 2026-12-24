@@ -1,6 +1,8 @@
 /target
 .kiro
 env.bat
+env.ps1
+src/main/resources/secrets.properties
 
 # Log4j2 output
 /logs

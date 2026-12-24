@@ -49,17 +49,20 @@ public class SourceDocumentIndexer implements ApplicationRunner {
     private final DocumentRegistry       registry;
     private final DocumentIngestor       vectorIngestor;  // active when vector.enabled=true
     private final SimpleDocumentIngestor simpleIngestor;  // active when vector.enabled=false
+    private final com.example.agent.vector.VectorStore vectorStore; // null when vector.enabled=false
     private final RestClient             restClient = RestClient.create();
 
     public SourceDocumentIndexer(
             AgentProperties properties,
             DocumentRegistry registry,
             @Autowired(required = false) DocumentIngestor       vectorIngestor,
-            @Autowired(required = false) SimpleDocumentIngestor simpleIngestor) {
+            @Autowired(required = false) SimpleDocumentIngestor simpleIngestor,
+            @Autowired(required = false) com.example.agent.vector.VectorStore vectorStore) {
         this.config         = properties.getIngest();
         this.registry       = registry;
         this.vectorIngestor = vectorIngestor;
         this.simpleIngestor = simpleIngestor;
+        this.vectorStore    = vectorStore;
     }
 
     // ── Startup hook ─────────────────────────────────────────────────────────
@@ -77,6 +80,19 @@ public class SourceDocumentIndexer implements ApplicationRunner {
         if (!hasDir && !hasUrl) {
             log.info("No auto-ingest source configured (source-dir and source-url both blank)");
             return;
+        }
+
+        // Health gate: in vector mode, don't attempt a bulk ingest when Milvus is
+        // unreachable. Otherwise every document extracts fine but fails at the vector
+        // upsert, flooding the registry with FAILED records. Skip cleanly and let the
+        // operator retry once Milvus is up (or set agent.vector.enabled=false).
+        if (vectorIngestor != null && simpleIngestor == null) {
+            if (vectorStore == null || !vectorStore.isHealthy()) {
+                log.warn("Startup auto-ingest SKIPPED — vector mode is on but Milvus is not available. "
+                        + "Start Milvus and restart, or set agent.vector.enabled=false. "
+                        + "No documents were marked FAILED.");
+                return;
+            }
         }
 
         if (hasDir) {

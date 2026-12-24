@@ -25,13 +25,21 @@ public class AuditService {
 
     // ── Document lifecycle ───────────────────────────────────────────────────
 
+    /**
+     * Audits an upload. {@code documentType} and {@code title} are included; the
+     * description is deliberately NOT part of the audit trail. Both may be null when
+     * the request was rejected before the details were validated.
+     */
     public void documentUploaded(String applicationId, String fileName,
-                                 String documentId, long sizeBytes, boolean success) {
+                                 String documentId, long sizeBytes, boolean success,
+                                 String documentType, String title) {
         log("DOCUMENT_UPLOAD", success ? "SUCCESS" : "FAILURE",
                 "applicationId", applicationId,
                 "fileName",      fileName,
                 "documentId",    documentId,
-                "sizeBytes",     sizeBytes);
+                "sizeBytes",     sizeBytes,
+                "documentType",  documentType,
+                "title",         title);
     }
 
     public void directoryIngested(String applicationId, String directory,
@@ -93,7 +101,9 @@ public class AuditService {
     private static String format(Object value) {
         if (value == null) return "\"\"";
         if (value instanceof Number || value instanceof Boolean) return value.toString();
-        String s = value.toString().replace("\"", "'");
+        // Replace quotes, and any control character (CR/LF/tab...) so a user-supplied value
+        // such as a title can never break out of its field or forge an extra audit line.
+        String s = value.toString().replace("\"", "'").replaceAll("\\p{Cntrl}", " ");
         return "\"" + s + "\"";
     }
 }

@@ -112,8 +112,18 @@ public class SupplementalQaService {
      */
     @Transactional(readOnly = true)
     public List<Answer> answerAll(String reservationId, String cid, List<Question> questions) {
-        log.info("Supplemental QA batch — reservationId={} cid={} questions={}",
-                reservationId, cid, questions.size());
+        return answerAll(reservationId, cid, questions, false);
+    }
+
+    /**
+     * As {@link #answerAll(String, String, List)}, optionally searching every version of each
+     * document instead of only the latest.
+     */
+    @Transactional(readOnly = true)
+    public List<Answer> answerAll(String reservationId, String cid, List<Question> questions,
+                                  boolean includeAllVersions) {
+        log.info("Supplemental QA batch — reservationId={} cid={} questions={} includeAllVersions={}",
+                reservationId, cid, questions.size(), includeAllVersions);
 
         // Latest stored AI summary for the reservation (loaded once, reused).
         String summaryText = summaryRepository
@@ -126,24 +136,24 @@ public class SupplementalQaService {
 
         List<Answer> answers = new java.util.ArrayList<>(questions.size());
         for (Question q : questions) {
-            answers.add(answerOne(reservationId, cid, summaryText, q.question(), q.hint()));
+            answers.add(answerOne(reservationId, cid, summaryText, q.question(), q.hint(), includeAllVersions));
         }
         return answers;
     }
 
     /** Answers a single question against the already-loaded reservation summary. */
     private Answer answerOne(String reservationId, String cid, String summaryText,
-                             String question, String hint) {
+                             String question, String hint, boolean includeAllVersions) {
         // Relevant document excerpts for THIS question (RAG scoped to the reservation).
         RetrievalService.RetrievalResult retrieval =
-                retrievalService.retrieve(reservationId, question);
+                retrievalService.retrieve(reservationId, question, includeAllVersions);
         String documentContext = retrieval.hasContext() ? retrieval.contextBlock() : null;
 
         // The logged-in user's personal knowledge base (RAG scoped to the CID),
         // using the SAME retrieval mechanism — a CID is just another scoping key.
         boolean hasCid = cid != null && !cid.isBlank();
         RetrievalService.RetrievalResult userRetrieval = hasCid
-                ? retrievalService.retrieve(cid, question)
+                ? retrievalService.retrieve(cid, question, includeAllVersions)
                 : RetrievalService.RetrievalResult.empty();
         String userContext = userRetrieval.hasContext() ? userRetrieval.contextBlock() : null;
 

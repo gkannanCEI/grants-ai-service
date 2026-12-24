@@ -64,7 +64,7 @@ public class BaseAgentRunner implements AgentRunner {
         // 2a. When an applicationId is provided, ground the message in that
         //     application's indexed documents (RAG). Otherwise it's a plain chat.
         String groundedMessage = retrievalService.buildGroundedMessage(
-                request.applicationId(), request.message()
+                request.applicationId(), request.message(), request.includeAllVersions()
         );
 
         // 2b. Enrich with conversation history
@@ -101,7 +101,52 @@ public class BaseAgentRunner implements AgentRunner {
 
         } catch (Exception e) {
             log.error("Agent turn failed — sessionId={}", sessionId, e);
-            throw new AgentException("Agent execution failed: " + e.getMessage(), e);
+            throw new AgentException(toUserFacingMessage(e), e);
         }
+    }
+
+    /**
+     * Translates a raw exception from the LLM/ADK layer into a clear,
+     * actionable message for the caller. The original cause is still logged
+     * above and attached to the thrown {@link AgentException}, so no detail is
+     * lost — we only control what the API consumer sees.
+     */
+    private String toUserFacingMessage(Exception e) {
+        String raw = e.getMessage() == null ? "" : e.getMessage();
+        String lower = raw.toLowerCase();
+
+        // Missing / empty Gemini (or other provider) API key — a server
+        // configuration problem, not something the end user can fix.
+        if (lower.contains("api key") || lower.contains("api_key")
+                || lower.contains("google_api_key") || lower.contains("gemini_api_key")) {
+            return "The agent is not configured correctly: the model API key is missing. "
+                    + "Set GOOGLE_API_KEY (or agent.provider.api-key) and restart the service.";
+        }
+
+        // Authentication/authorization rejected by the provider.
+        if (lower.contains("permission denied") || lower.contains("unauthenticated")
+                || lower.contains("401") || lower.contains("403")
+                || lower.contains("invalid api key") || lower.contains("api key not valid")) {
+            return "The model rejected the request due to invalid or unauthorized credentials. "
+                    + "Verify the configured API key has access to the selected model.";
+        }
+
+        // Provider rate limit / quota exhausted.
+        if (lower.contains("quota") || lower.contains("rate limit")
+                || lower.contains("resource exhausted") || lower.contains("429")) {
+            return "The model is temporarily unavailable due to rate limiting or quota limits. "
+                    + "Please wait a moment and try again.";
+        }
+
+        // Network / provider connectivity issues.
+        if (lower.contains("timeout") || lower.contains("timed out")
+                || lower.contains("connection refused") || lower.contains("unavailable")
+                || lower.contains("deadline")) {
+            return "Could not reach the model provider. Please check connectivity and try again.";
+        }
+
+        // Fallback: keep it generic rather than leaking library internals.
+        return "The agent could not process this request. Please try again, "
+                + "and if the problem persists contact support.";
     }
 }

@@ -22,6 +22,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import com.example.agent.embedding.EmbeddingClient;
 import com.example.agent.exception.ToolExecutionException;
+import com.example.agent.exception.VectorStoreException;
 import com.example.agent.vector.VectorDocument;
 import com.example.agent.vector.VectorStore;
 
@@ -92,6 +93,16 @@ public class DocumentIngestor {
      * @return IngestResult with documentId and ingestion statistics
      */
     public IngestResult ingest(MultipartFile file, String applicationId) {
+        return ingest(file, applicationId, DocumentDetails.defaultsFor(file.getOriginalFilename()));
+    }
+
+    /**
+     * Same as {@link #ingest(MultipartFile, String)} but also records the supplied
+     * document details on the metadata row. The details must already be validated
+     * (see {@link DocumentDetails#resolve}); they do not affect extraction, chunking
+     * or embedding, and nothing about them is written to Milvus.
+     */
+    public IngestResult ingest(MultipartFile file, String applicationId, DocumentDetails details) {
         String documentId = UUID.randomUUID().toString();
         String fileName   = file.getOriginalFilename() != null
                             ? file.getOriginalFilename() : "unknown";
@@ -117,17 +128,37 @@ public class DocumentIngestor {
         String effectiveAppId = (applicationId != null && !applicationId.isBlank())
                 ? applicationId : InMemoryDocumentStore.DEFAULT_APPLICATION_ID;
 
-        // 3. Embed and upsert all chunks in batches
+        // Partial-failure isolation: check the vector store is reachable BEFORE spending
+        // time and embedding-API cost. If it's down, fail fast with a clearly retryable
+        // signal — the text extraction above already succeeded, so a retry only needs to
+        // re-run embedding + upsert, not re-extract.
+        if (!vectorStore.isHealthy()) {
+            throw new VectorStoreException(
+                    "Vector store unavailable — document '" + fileName + "' was extracted and chunked ("
+                    + chunks.size() + " chunks) but not stored. This is retryable: start Milvus and "
+                    + "re-ingest, or set agent.vector.enabled=false to use the in-memory store.");
+        }
+
+        // 3. Embed all chunks in one batched call (one HTTP round-trip where the provider
+        //    supports it), then validate dimensions before touching Milvus.
+        List<String> chunkTexts = chunks.stream().map(DocumentChunk::text).toList();
+        List<List<Float>> embeddings = embeddingClient.embedBatch(chunkTexts);
+
+        if (embeddings.size() != chunks.size()) {
+            throw new ToolExecutionException("ingestDocument",
+                    "Embedding batch returned " + embeddings.size() + " vectors for "
+                    + chunks.size() + " chunks — provider response was incomplete.");
+        }
+
         List<VectorDocument> vectorDocs = new ArrayList<>(chunks.size());
-        for (DocumentChunk chunk : chunks) {
-            List<Float> embedding = embeddingClient.embed(chunk.text());
+        for (int i = 0; i < chunks.size(); i++) {
+            DocumentChunk chunk    = chunks.get(i);
+            List<Float>   embedding = embeddings.get(i);
 
             // Guard: a malformed/empty embedding or a dimension mismatch with the Milvus
             // collection is a common cause of huge gRPC buffer allocations (OOM) or silent
             // corruption. Fail fast with a clear message instead.
             int actualDim = (embedding == null) ? 0 : embedding.size();
-            log.debug("Embedded chunk {} — dimension={} (expected={})",
-                    chunk.chunkIndex(), actualDim, expectedDimension);
             if (actualDim != expectedDimension) {
                 throw new ToolExecutionException("ingestDocument",
                         "Embedding dimension mismatch for chunk " + chunk.chunkIndex()
@@ -151,7 +182,15 @@ public class DocumentIngestor {
             ));
         }
 
-        vectorStore.upsert(vectorDocs);
+        // 4. Store in Milvus. A failure here is retryable (extraction already done).
+        try {
+            vectorStore.upsert(vectorDocs);
+        } catch (VectorStoreException e) {
+            throw new VectorStoreException(
+                    "Document '" + fileName + "' was extracted and embedded but the vector-store "
+                    + "write failed (" + e.getMessage() + "). This is retryable — re-ingest once "
+                    + "Milvus is healthy.", e);
+        }
 
         log.info("Ingestion complete — documentId={} chunks={} stored in Milvus",
                 documentId, vectorDocs.size());
@@ -163,10 +202,39 @@ public class DocumentIngestor {
                 extraction.mimeType(),
                 extraction.text().length(),
                 chunks.size(),
-                extraction.pageCount()
+                extraction.pageCount(),
+                details.documentType(),
+                details.title(),
+                details.description(),
+                details.extractKnowledgeObjects(),
+                details.buildOntology(),
+                details.generateStructuredPolicyObjects(),
+                details.generationRequestId(),
+                null                                   // version is assigned when the row is registered
         );
-        documentRegistry.register(result);
-        return result;
+        try {
+            return documentRegistry.register(result, details.version());
+        } catch (RuntimeException e) {
+            // The chunks are already in Milvus but the document was not recorded (for example a
+            // version conflict that appeared after the early check). Remove them so no searchable
+            // chunks exist for a document the registry does not know about.
+            removeStoredChunks(vectorDocs);
+            throw e;
+        }
+    }
+
+    /** Best-effort removal of chunks that were just stored; stops at the first failure. */
+    private void removeStoredChunks(List<VectorDocument> docs) {
+        for (VectorDocument doc : docs) {
+            try {
+                vectorStore.delete(doc.id());
+            } catch (Exception ex) {
+                log.warn("Could not remove chunk {} after a failed registration ({}); "
+                        + "remaining chunks of the document may be left in the vector store",
+                        doc.id(), ex.getMessage());
+                return;
+            }
+        }
     }
 
     // ── Private helpers ──────────────────────────────────────────────────────

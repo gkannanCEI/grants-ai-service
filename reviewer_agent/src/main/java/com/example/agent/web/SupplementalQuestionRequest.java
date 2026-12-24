@@ -53,7 +53,13 @@ public record SupplementalQuestionRequest(
                 requiredMode = Schema.RequiredMode.REQUIRED)
         @NotEmpty(message = "questions must contain at least one item")
         @Valid
-        List<QuestionItem> questions
+        List<QuestionItem> questions,
+
+        @Schema(description = "When true, older versions of a re-uploaded document are searched as well "
+                + "(for example to compare versions). Default false: only the latest version of each "
+                + "document is searched.",
+                nullable = true, defaultValue = "false")
+        Boolean includeAllVersions
 ) {
 
     /**

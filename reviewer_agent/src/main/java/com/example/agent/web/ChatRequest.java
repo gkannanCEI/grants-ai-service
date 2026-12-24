@@ -19,5 +19,11 @@ public record ChatRequest(
         String applicationId,
 
         @NotBlank(message = "message must not be blank")
-        String message
+        String message,
+
+        @io.swagger.v3.oas.annotations.media.Schema(
+                description = "When true, older versions of a re-uploaded document are searched as well. "
+                        + "Default false: only the latest version of each document is searched.",
+                nullable = true, defaultValue = "false")
+        Boolean includeAllVersions
 ) {}

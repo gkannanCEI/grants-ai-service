@@ -2,22 +2,33 @@ package com.example.agent.retrieval;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import com.example.agent.document.DocumentRegistry;
 import com.example.agent.embedding.EmbeddingClient;
 import com.example.agent.vector.VectorDocument;
 import com.example.agent.vector.VectorStore;
 
 /**
- * Retrieval-augmented context builder for application-scoped chat.
+ * Retrieval-augmented context builder for chat and question answering.
  *
- * Given a user question and an applicationId, embeds the question and searches
- * the vector store for the most relevant chunks stored under that application,
- * then formats them into a context block that can be injected into the prompt.
+ * Embeds the user's question and searches the vector store for the most relevant
+ * chunks, then formats them into a context block that is injected into the prompt:
+ * <ul>
+ *   <li>with an applicationId: only chunks filed under that application are searched;</li>
+ *   <li>without one: every indexed document is searched, so the user does not have to
+ *       know or assign an application first.</li>
+ * </ul>
+ *
+ * <p><b>Versions.</b> When a document has been uploaded more than once (same applicationId,
+ * documentType and title), only its newest INDEXED version is searched by default, so the old
+ * and new text of the same BRD are never mixed in one answer. Older versions are not deleted;
+ * pass {@code includeAllVersions = true} to search them too (for example to compare years).
  *
  * Degrades gracefully: if the vector store / embedding client is unavailable
  * (e.g. {@code agent.vector.enabled=false} or Milvus down), returns empty
@@ -29,41 +40,80 @@ public class RetrievalService {
     private static final Logger log = LoggerFactory.getLogger(RetrievalService.class);
 
     /** How many chunks to pull for context. */
-    private static final int DEFAULT_TOP_K = 8;
+    static final int DEFAULT_TOP_K = 8;
 
-    private final VectorStore     vectorStore;      // null when vector.enabled=false
-    private final EmbeddingClient embeddingClient;  // null when vector.enabled=false
+    private final VectorStore      vectorStore;      // null when vector.enabled=false
+    private final EmbeddingClient  embeddingClient;  // null when vector.enabled=false
+    private final DocumentRegistry documentRegistry;
 
     public RetrievalService(
             @Autowired(required = false) VectorStore     vectorStore,
-            @Autowired(required = false) EmbeddingClient embeddingClient) {
-        this.vectorStore     = vectorStore;
-        this.embeddingClient = embeddingClient;
+            @Autowired(required = false) EmbeddingClient embeddingClient,
+            DocumentRegistry documentRegistry) {
+        this.vectorStore      = vectorStore;
+        this.embeddingClient  = embeddingClient;
+        this.documentRegistry = documentRegistry;
     }
 
     /**
-     * Retrieves relevant context for a question, scoped to the given applicationId.
+     * Retrieves relevant context for a question, scoped to the given applicationId,
+     * searching only the latest version of each document.
      *
      * @return a {@link RetrievalResult}; {@link RetrievalResult#hasContext()} is
      *         false when nothing relevant was found or retrieval is unavailable
      */
     public RetrievalResult retrieve(String applicationId, String question) {
+        return retrieve(applicationId, question, false);
+    }
+
+    /**
+     * As {@link #retrieve(String, String)}, optionally searching every version of each document.
+     * A blank applicationId returns an empty result (this method is always scoped).
+     */
+    public RetrievalResult retrieve(String applicationId, String question, boolean includeAllVersions) {
         if (applicationId == null || applicationId.isBlank()) {
             return RetrievalResult.empty();
         }
+        return search(applicationId, question, includeAllVersions);
+    }
+
+    /**
+     * Retrieves relevant context for a question from EVERY indexed document, regardless
+     * of which application it is filed under, searching only the latest version of each.
+     */
+    public RetrievalResult retrieveFromAll(String question) {
+        return retrieveFromAll(question, false);
+    }
+
+    /** As {@link #retrieveFromAll(String)}, optionally searching every version of each document. */
+    public RetrievalResult retrieveFromAll(String question, boolean includeAllVersions) {
+        return search(null, question, includeAllVersions);
+    }
+
+    /** Shared search. {@code applicationId == null} means "do not filter by application". */
+    private RetrievalResult search(String applicationId, String question, boolean includeAllVersions) {
+        String scope = (applicationId == null ? "all documents" : "applicationId=" + applicationId)
+                + (includeAllVersions ? " (all versions)" : " (latest versions)");
+
         if (vectorStore == null || embeddingClient == null || !vectorStore.isHealthy()) {
             log.info("Retrieval unavailable (vectorStore/embeddingClient absent or unhealthy) — "
-                    + "answering without document context for applicationId={}", applicationId);
+                    + "answering without document context for {}", scope);
             return RetrievalResult.empty();
         }
 
         try {
+            // Superseded versions are looked up in Postgres and excluded by document id, so no
+            // Milvus schema change is needed and old versions stay available when asked for.
+            Set<String> superseded = includeAllVersions
+                    ? Set.of()
+                    : documentRegistry.supersededDocumentIds(applicationId);
+
             List<Float> queryEmbedding = embeddingClient.embed(question);
             List<VectorDocument> hits =
-                    vectorStore.search(queryEmbedding, DEFAULT_TOP_K, applicationId);
+                    vectorStore.search(queryEmbedding, DEFAULT_TOP_K, applicationId, superseded);
 
             if (hits.isEmpty()) {
-                log.info("No document context found for applicationId={}", applicationId);
+                log.info("No document context found for {}", scope);
                 return RetrievalResult.empty();
             }
 
@@ -91,26 +141,57 @@ public class RetrievalService {
                 contextBuilder.append('[').append(label).append("]\n").append(content);
             }
 
-            log.info("Retrieved {} chunk(s) for applicationId={}", chunks.size(), applicationId);
+            log.info("Retrieved {} chunk(s) for {}", chunks.size(), scope);
             return new RetrievalResult(!chunks.isEmpty(), contextBuilder.toString(), chunks.size(), chunks);
         } catch (Exception e) {
             // Never fail the chat turn because retrieval hit a problem.
-            log.warn("Retrieval failed for applicationId={} — {}", applicationId, e.getMessage());
+            log.warn("Retrieval failed for {} — {}", scope, e.getMessage());
             return RetrievalResult.empty();
         }
     }
 
     /**
-     * Wraps a user question with retrieved context and grounding instructions.
-     * If no context is available, returns the original question unchanged.
+     * Wraps a user question with retrieved context and grounding instructions, searching
+     * only the latest version of each document.
      */
     public String buildGroundedMessage(String applicationId, String question) {
-        // No applicationId → plain conversation, pass the question through unchanged.
+        return buildGroundedMessage(applicationId, question, false);
+    }
+
+    /**
+     * Wraps a user question with retrieved context and grounding instructions.
+     *
+     * <ul>
+     *   <li>applicationId given: context comes from that application's documents only.</li>
+     *   <li>applicationId blank: context comes from all indexed documents. When nothing can
+     *       be retrieved (vector store off/down/empty) the question is passed through unchanged.</li>
+     * </ul>
+     *
+     * @param includeAllVersions when true, older versions of a document are searched as well
+     */
+    public String buildGroundedMessage(String applicationId, String question, boolean includeAllVersions) {
+        // No applicationId → search every indexed document.
         if (applicationId == null || applicationId.isBlank()) {
-            return question;
+            RetrievalResult all = retrieveFromAll(question, includeAllVersions);
+            if (!all.hasContext()) {
+                return question;
+            }
+            return """
+                    The user is asking a question. Use the DOCUMENT CONTEXT below, which contains the
+                    excerpts from the indexed documents that are most relevant to the question, to answer it.
+                    Quote exact values (names, amounts, dates, IDs). If the context does not contain the
+                    answer, say you could not find it in the indexed documents; do not invent it. If the
+                    message is only a greeting or is unrelated to the documents, just reply normally.
+
+                    === DOCUMENT CONTEXT (all indexed documents) ===
+                    %s
+                    === END CONTEXT ===
+
+                    Question: %s
+                    """.formatted(all.contextBlock(), question);
         }
 
-        RetrievalResult result = retrieve(applicationId, question);
+        RetrievalResult result = retrieve(applicationId, question, includeAllVersions);
         if (!result.hasContext()) {
             // An applicationId WAS provided but no indexed content was found for it.
             // Be explicit so the agent doesn't confusingly ask the user to supply an

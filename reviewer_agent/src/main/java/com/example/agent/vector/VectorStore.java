@@ -1,5 +1,6 @@
 package com.example.agent.vector;
 
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -39,11 +40,34 @@ public interface VectorStore {
     List<VectorDocument> search(List<Float> queryEmbedding, int topK, String applicationId);
 
     /**
+     * Searches for the top-k most similar documents, optionally restricted to one application
+     * and skipping the chunks of specific documents.
+     *
+     * @param queryEmbedding       The embedding vector of the search query
+     * @param topK                 Maximum number of results to return
+     * @param applicationId        Restrict results to this application; null or blank means all applications
+     * @param excludedDocumentIds  Document IDs (the chunk {@code source}) whose chunks must NOT be
+     *                             returned, e.g. superseded document versions; null or empty means none
+     * @return Ranked list of matching documents with similarity scores
+     */
+    List<VectorDocument> search(List<Float> queryEmbedding, int topK, String applicationId,
+                                Collection<String> excludedDocumentIds);
+
+    /**
      * Deletes a document by its ID.
      *
      * @param id The document ID to delete
      */
     void delete(String id);
+
+    /**
+     * Deletes every chunk that belongs to one document (the chunk {@code source} is the
+     * documentId). Deleting a document that has no chunks is not an error, so the call
+     * can be repeated safely after a partial failure.
+     *
+     * @param documentId The document whose chunks are removed
+     */
+    void deleteByDocumentId(String documentId);
 
     /**
      * Returns true if the collection is ready and accessible.
